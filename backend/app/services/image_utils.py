@@ -154,6 +154,7 @@ async def composite_sticker(
 async def restore_sticker_core(
     ai_url: str,
     composite_url: str,
+    blend_mask_b64: str,
     core_mask_b64: str,
 ) -> str:
     """
@@ -165,13 +166,21 @@ async def restore_sticker_core(
     if ai_img.size != comp_img.size:
         ai_img = ai_img.resize(comp_img.size, Image.LANCZOS)
 
+    blend_mask = decode_b64_image(blend_mask_b64).convert("L")
     core_mask = decode_b64_image(core_mask_b64).convert("L")
+    if blend_mask.size != comp_img.size:
+        blend_mask = blend_mask.resize(comp_img.size, Image.NEAREST)
     if core_mask.size != comp_img.size:
         core_mask = core_mask.resize(comp_img.size, Image.NEAREST)
 
-    # Slightly blur mask edge to avoid hard patch boundaries.
+    # Allow AI edits only near sticker neighborhood (edge/shadow band).
+    blend_mask_soft = blend_mask.filter(ImageFilter.GaussianBlur(radius=6))
+    local_merged = Image.composite(ai_img, comp_img, blend_mask_soft)
+
+    # Slightly blur core edge to avoid hard patch boundaries, and keep
+    # deterministic sticker geometry/scale from Pillow composite.
     core_mask_soft = core_mask.filter(ImageFilter.GaussianBlur(radius=1.5))
-    merged = Image.composite(comp_img, ai_img, core_mask_soft)
+    merged = Image.composite(comp_img, local_merged, core_mask_soft)
 
     out_bytes = image_to_bytes(merged.convert("RGB"))
     return await upload_image(out_bytes, "image/png")

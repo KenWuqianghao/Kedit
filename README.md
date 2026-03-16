@@ -215,18 +215,25 @@ Implementation chain:
 
 1. Validate keyframe/sticker existence.
 2. Convert normalized transform to frame pixel space using `canvas_width/canvas_height` correction.
-3. Build deterministic placement image with Pillow (`composite_sticker`):
-   - resize with `LANCZOS`
-   - rotate with `BICUBIC` and clockwise/ccw correction
-   - paste with alpha channel
-4. Call `fal-ai/nano-banana-pro/edit` for harmonization.
-5. Post-process with `restore_sticker_core` to lock sticker core geometry and reduce AI size drift.
+3. Build spatial constraints from transform + sticker geometry:
+   - target center in pixel coordinates
+   - target size estimate including rotation bbox
+4. Call `fal-ai/nano-banana-pro/edit` for direct fusion:
+   - image 1: original frame
+   - image 2: sticker identity reference
+   - optional image 3: project style reference
+5. Validate output locality and retry once with stricter prompt if placement drifts.
 6. Push old image into keyframe `history`, replace `current_image_url`.
 
 Techniques used:
 
-- Deterministic-first compositing before AI (keeps exact user placement).
-- Geometry lock via mask-based core restoration (keeps ratio/size stable).
+- Pure Gemini fusion (no mask-based post-composite patching).
+- Prompt-level pixel-space placement constraints.
+- Output locality validation + strict retry for positional reliability.
+- API-level output-size guidance:
+  - closest supported `aspect_ratio` chosen from input frame dimensions
+  - `resolution` tier (`1K`/`2K`/`4K`) chosen from input frame long edge
+  - no backend post-resize or crop
 - Prompt augmentation with scene context (`scene_description`) when present.
 
 Style reference behavior:
@@ -265,6 +272,7 @@ Style reference behavior:
   - original frame
   - sketch-composited frame
   - optional style reference image
+- Sets `aspect_ratio`/`resolution` from input frame dimensions (API-level size guidance).
 
 Technique:
 
@@ -279,6 +287,7 @@ Style reference behavior:
 - Endpoint model: `fal-ai/nano-banana-pro/edit`.
 - Uses `full_prompt = style_instruction + scene_description + user_prompt`.
 - Sends current image (+ optional style ref image) as model inputs.
+- Sets `aspect_ratio`/`resolution` from input frame dimensions (API-level size guidance).
 
 Technique:
 
@@ -375,9 +384,9 @@ Style reference behavior:
 ## Design Notes
 
 - Image assets are uploaded to fal storage/CDN via `fal_client.upload_async`
-- Sticker placement is deterministic first (Pillow composite), then AI harmonization is applied
-- Sticker core can be restored from deterministic composite to reduce AI geometry drift
+- Sticker fusion uses pure Gemini edit flow with spatial prompt constraints + validation retry
 - Transform coordinates are normalized (`0..1`) for resolution-independent editing
+- Gemini output size is guided via API (`aspect_ratio` + `resolution`), not backend crop/resize
 - Propagation uses bounded concurrency (`Semaphore(5)`)
 - Project and keyframe data are currently stored in-memory (`backend/app/store.py`)
 
