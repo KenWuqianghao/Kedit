@@ -154,6 +154,178 @@ All responses use `{"data": ...}` on success and `{"error": {...}}` on failure.
 - `POST /api/v1/keyframes/{keyframe_id}/revert`
 - `POST /api/v1/keyframes/{keyframe_id}/propagate-sticker`
 
+## Endpoint Implementation Details (Methods and Techniques)
+
+This section explains how each endpoint is implemented under the hood, including model wiring, geometry handling, and style-reference behavior.
+
+### `GET /health`
+
+- Returns a static readiness payload from `app.main`.
+- Used as a lightweight liveness probe for local/dev health checks.
+
+### Project Endpoints
+
+#### `POST /api/v1/projects`
+
+- Creates a new in-memory project object via `store.create_project()`.
+- Initializes `style_reference_url` to `null` so all generation endpoints can read one canonical style ref later.
+
+#### `GET /api/v1/projects`
+
+- Returns summarized project cards via `store.list_projects()`.
+- Computes `keyframe_count` and `sticker_count` server-side to keep frontend logic simple.
+
+#### `GET /api/v1/projects/{project_id}`
+
+- Returns full project graph (keyframes + stickers + style ref).
+- Uses consistent 404 JSON envelope for reliable frontend error handling.
+
+#### `POST /api/v1/projects/{project_id}/keyframes`
+
+- Accepts multipart `files`.
+- Uploads each file directly to fal CDN (`upload_image_file` -> `fal_client.upload_async`) and persists returned URL.
+- Technique: no local disk storage for media, reducing local path/static hosting complexity.
+- Failure handling: storage errors mapped to `502 storage_upload_failed`.
+
+#### `POST /api/v1/projects/{project_id}/stickers`
+
+- Accepts multipart `file` + `name` (`Form` parsing).
+- Upload pipeline is the same as keyframes (direct fal upload).
+- Sticker metadata + `reference_image_url` are persisted in store for reuse across frames.
+
+#### `PATCH /api/v1/projects/{project_id}/style-reference`
+
+- Stores a project-level style reference URL.
+- Technique: single source of style truth per project, automatically reused by multiple generation endpoints.
+
+#### `DELETE /api/v1/projects/{project_id}/stickers/{sticker_id}`
+
+- Deletes from both project sticker list and global sticker index.
+- Returns `204` on success.
+
+### Keyframe Endpoints
+
+#### `GET /api/v1/keyframes/{keyframe_id}`
+
+- Fetches keyframe entity and returns as-is from in-memory store.
+
+#### `POST /api/v1/keyframes/{keyframe_id}/sticker-edit`
+
+Implementation chain:
+
+1. Validate keyframe/sticker existence.
+2. Convert normalized transform to frame pixel space using `canvas_width/canvas_height` correction.
+3. Build deterministic placement image with Pillow (`composite_sticker`):
+   - resize with `LANCZOS`
+   - rotate with `BICUBIC` and clockwise/ccw correction
+   - paste with alpha channel
+4. Call `fal-ai/nano-banana-pro/edit` for harmonization.
+5. Post-process with `restore_sticker_core` to lock sticker core geometry and reduce AI size drift.
+6. Push old image into keyframe `history`, replace `current_image_url`.
+
+Techniques used:
+
+- Deterministic-first compositing before AI (keeps exact user placement).
+- Geometry lock via mask-based core restoration (keeps ratio/size stable).
+- Prompt augmentation with scene context (`scene_description`) when present.
+
+Style reference behavior:
+
+- If `project.style_reference_url` exists, it is appended to `image_urls` as an additional reference image.
+- Prompt also includes explicit style-preservation instruction.
+
+#### `POST /api/v1/keyframes/{keyframe_id}/brush-edit`
+
+Dispatches by mode:
+
+- `inpaint` -> `_run_inpaint`
+- `concept` -> `_run_concept`
+
+Both write result back to `current_image_url` and append old URL to `history`.
+
+##### Inpaint mode (`_run_inpaint`)
+
+- Endpoint model: `fal-ai/flux-general/inpainting`.
+- Converts brush mask from base64 to binary mask resized to exact frame dimensions (`NEAREST`) via `resize_mask_to_match`.
+- Sends `image_url + mask_url + prompt + strength`.
+
+Technique:
+
+- Mask passed as data URI to avoid extra asset-upload roundtrip.
+
+Style reference behavior:
+
+- Weak style conditioning only: style text is prepended to prompt.
+- Style image itself is not passed to inpainting endpoint.
+
+##### Concept mode (`_run_concept`)
+
+- Endpoint model: `fal-ai/nano-banana-pro/edit`.
+- First creates a translucent sketch overlay image (`composite_sketch`), then sends:
+  - original frame
+  - sketch-composited frame
+  - optional style reference image
+
+Technique:
+
+- Prompt frames sketch as positional/conceptual hint, not a line-art target, improving realism.
+
+Style reference behavior:
+
+- Strong style conditioning: style ref is passed as extra image in `image_urls`.
+
+#### `POST /api/v1/keyframes/{keyframe_id}/prompt-edit`
+
+- Endpoint model: `fal-ai/nano-banana-pro/edit`.
+- Uses `full_prompt = style_instruction + scene_description + user_prompt`.
+- Sends current image (+ optional style ref image) as model inputs.
+
+Technique:
+
+- Text-only edits still inherit project style and scene context without requiring masks/sketches.
+
+Style reference behavior:
+
+- Strong style conditioning by appending style ref image to `image_urls`.
+
+#### `PATCH /api/v1/keyframes/{keyframe_id}/description`
+
+- Updates `scene_description` for the keyframe.
+- Technique: stores editable semantic context that is later injected into sticker/concept/prompt generation prompts.
+
+#### `POST /api/v1/keyframes/{keyframe_id}/undo`
+
+- Pops from `history` stack into `current_image_url`.
+- Returns `400 no_history` when history is empty.
+
+#### `POST /api/v1/keyframes/{keyframe_id}/revert`
+
+- Resets `current_image_url` to `original_image_url`.
+- Clears `history` entirely.
+
+### Sticker Propagation Endpoint
+
+#### `POST /api/v1/keyframes/{keyframe_id}/propagate-sticker`
+
+- Applies same sticker transform across sibling keyframes in the same project.
+- Reuses the exact `run_sticker_edit` pipeline for each target frame.
+- Runs with `asyncio.gather` + `Semaphore(5)` for bounded concurrency.
+- Returns per-frame success/error records instead of failing all on one error.
+
+Style reference behavior:
+
+- Inherited automatically from `run_sticker_edit`, so propagation uses project style ref exactly like single-frame sticker edit.
+
+### Style-Reference Summary Matrix
+
+| Endpoint | Uses style ref as image input | Uses style ref text prompt hint |
+|---|---|---|
+| `sticker-edit` | Yes | Yes |
+| `prompt-edit` | Yes | Yes |
+| `brush-edit` (`concept`) | Yes | Yes |
+| `brush-edit` (`inpaint`) | No | Yes |
+| `propagate-sticker` | Yes (via `run_sticker_edit`) | Yes |
+
 ## Request Schema Highlights
 
 ### `sticker-edit`
