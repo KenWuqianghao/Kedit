@@ -1,0 +1,21 @@
+.DS_Store
+.cursor/
+.mypy_cache/
+**/__pycache__/
+*.py[cod]
+
+# Local env / secrets
+backend/.env
+frontend/.env.local
+
+# Python build artifacts
+**/*.egg-info/
+build/
+dist/
+wheels/
+
+# Frontend artifacts
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/coverage/
